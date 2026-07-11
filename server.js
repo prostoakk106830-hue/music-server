@@ -6,7 +6,7 @@ const app = express();
 const PORT = process.env.PORT || 3000;
 
 // Базовый URL Piped API (можно сменить на другой инстанс, если этот упадёт)
-const PIPED_API = 'https://pipedapi.kavin.rocks';
+const PIPED_API = 'https://pipedapi-libre.kavin.rocks';
 
 app.use(cors());
 app.use(express.json());
