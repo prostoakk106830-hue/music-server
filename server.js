@@ -1,41 +1,38 @@
 const express = require('express');
 const cors = require('cors');
-const axios = require('axios'); // нужно будет добавить в package.json
+const axios = require('axios');
 
 const app = express();
 const PORT = process.env.PORT || 3000;
 
-// Базовый URL Piped API (можно сменить на другой инстанс, если этот упадёт)
-const PIPED_API = 'https://pipedapi-libre.kavin.rocks';
-
 app.use(cors());
 app.use(express.json());
 
-// === Поиск треков через Piped ===
+// === Поиск треков через SoundCloud ===
 app.get('/search', async (req, res) => {
     const query = req.query.q;
     if (!query) return res.status(400).json({ error: 'Query is required' });
 
     try {
-        const response = await axios.get(`${PIPED_API}/search`, {
+        // Используем публичный поиск SoundCloud
+        const response = await axios.get('https://api-v2.soundcloud.com/search/tracks', {
             params: {
                 q: query,
-                filter: 'videos' // только видео, но для музыки норм
+                client_id: 'WCTHl2NTW7JXl6BZOxyBvR8xM7QL9PkJ', // публичный client_id
+                limit: 20,
+                offset: 0
             }
         });
 
-        const items = response.data.items || [];
-        const tracks = items
-            .filter(item => item.type === 'stream') // убираем плейлисты и каналы
-            .slice(0, 20)
-            .map(item => ({
-                id: item.url ? item.url.split('v=')[1] : item.id, // извлекаем videoId
-                title: item.title,
-                artist: item.uploaderName || 'Неизвестный исполнитель',
-                thumbnail: item.thumbnail,
-                duration: item.duration,
-                url: item.url || `https://youtube.com/watch?v=${item.id}`
-            }));
+        const tracks = response.data.collection.map(track => ({
+            id: track.id.toString(),
+            title: track.title,
+            artist: track.user.username,
+            thumbnail: track.artwork_url ? track.artwork_url.replace('large.jpg', 't500x500.jpg') : '',
+            duration: formatDuration(track.duration),
+            url: track.permalink_url,
+            streamUrl: track.stream_url ? `${track.stream_url}?client_id=WCTHl2NTW7JXl6BZOxyBvR8xM7QL9PkJ` : null
+        }));
 
         res.json(tracks);
     } catch (err) {
@@ -44,41 +41,35 @@ app.get('/search', async (req, res) => {
     }
 });
 
-// === Стриминг аудио через Piped ===
-app.get('/stream/:videoId', async (req, res) => {
-    const videoId = req.params.videoId;
-    if (!videoId) return res.status(400).send('No video ID');
+// === Потоковое аудио ===
+app.get('/stream/:trackId', async (req, res) => {
+    const trackId = req.params.trackId;
+    if (!trackId) return res.status(400).send('No track ID');
 
-    console.log(`=== Stream request for ${videoId} ===`);
+    console.log(`=== Stream request for ${trackId} ===`);
 
     try {
-        // 1. Получаем информацию о потоках через Piped
-        const infoRes = await axios.get(`${PIPED_API}/streams/${videoId}`);
-        const streams = infoRes.data;
+        // Сначала получаем информацию о треке, чтобы достать stream_url
+        const infoRes = await axios.get(`https://api-v2.soundcloud.com/tracks/${trackId}`, {
+            params: {
+                client_id: 'WCTHl2NTW7JXl6BZOxyBvR8xM7QL9PkJ'
+            }
+        });
 
-        // Ищем аудиодорожку (audioStreams)
-        const audioStreams = streams.audioStreams || [];
-        if (audioStreams.length === 0) {
-            return res.status(404).send('No audio stream found');
+        const streamUrl = infoRes.data.stream_url;
+        if (!streamUrl) {
+            return res.status(404).send('No stream URL found');
         }
 
-        // Берём самую качественную (обычно последняя в массиве с наибольшим bitrate)
-        const bestAudio = audioStreams.reduce((best, current) => {
-            return (current.bitrate > best.bitrate) ? current : best;
-        }, audioStreams[0]);
+        const fullUrl = `${streamUrl}?client_id=WCTHl2NTW7JXl6BZOxyBvR8xM7QL9PkJ`;
 
-        console.log(`Selected audio: ${bestAudio.codec}, bitrate: ${bestAudio.bitrate}kbps`);
-
-        // 2. Piped возвращает прямую ссылку на аудиофайл (на своём же сервере)
-        const audioUrl = bestAudio.url;
-
-        // 3. Проксируем поток клиенту
+        // Проксируем аудиопоток клиенту
         const audioResponse = await axios({
             method: 'get',
-            url: audioUrl,
+            url: fullUrl,
             responseType: 'stream',
             headers: {
-                'User-Agent': 'Mozilla/5.0 (compatible; MusicPlayer/1.0)'
+                'User-Agent': 'Mozilla/5.0'
             }
         });
 
@@ -100,6 +91,14 @@ app.get('/stream/:videoId', async (req, res) => {
         }
     }
 });
+
+// Вспомогательная функция: форматирование миллисекунд в мин:сек
+function formatDuration(ms) {
+    const totalSeconds = Math.floor(ms / 1000);
+    const minutes = Math.floor(totalSeconds / 60);
+    const seconds = totalSeconds % 60;
+    return `${minutes}:${seconds.toString().padStart(2, '0')}`;
+}
 
 app.listen(PORT, () => {
     console.log(`Server running on port ${PORT}`);
