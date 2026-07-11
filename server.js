@@ -1,100 +1,102 @@
 const express = require('express');
 const cors = require('cors');
-const ytSearch = require('yt-search');
-const ytdl = require('@distube/ytdl-core');
-const fs = require('fs');
-const path = require('path');
+const axios = require('axios'); // нужно будет добавить в package.json
 
 const app = express();
 const PORT = process.env.PORT || 3000;
 
+// Базовый URL Piped API (можно сменить на другой инстанс, если этот упадёт)
+const PIPED_API = 'https://pipedapi.kavin.rocks';
+
 app.use(cors());
 app.use(express.json());
 
-// === Поиск ===
+// === Поиск треков через Piped ===
 app.get('/search', async (req, res) => {
     const query = req.query.q;
     if (!query) return res.status(400).json({ error: 'Query is required' });
 
     try {
-        const result = await ytSearch(query);
-        const tracks = result.videos
-            .filter(v => v.duration && v.duration.seconds > 0)
+        const response = await axios.get(`${PIPED_API}/search`, {
+            params: {
+                q: query,
+                filter: 'videos' // только видео, но для музыки норм
+            }
+        });
+
+        const items = response.data.items || [];
+        const tracks = items
+            .filter(item => item.type === 'stream') // убираем плейлисты и каналы
             .slice(0, 20)
-            .map(v => ({
-                id: v.videoId,
-                title: v.title,
-                artist: v.author?.name || 'Неизвестный исполнитель',
-                thumbnail: v.thumbnail,
-                duration: v.duration.timestamp,
-                url: `https://youtube.com/watch?v=${v.videoId}`
+            .map(item => ({
+                id: item.url ? item.url.split('v=')[1] : item.id, // извлекаем videoId
+                title: item.title,
+                artist: item.uploaderName || 'Неизвестный исполнитель',
+                thumbnail: item.thumbnail,
+                duration: item.duration,
+                url: item.url || `https://youtube.com/watch?v=${item.id}`
             }));
+
         res.json(tracks);
     } catch (err) {
-        console.error('Search error:', err);
+        console.error('Search error:', err.message);
         res.status(500).json({ error: 'Search failed' });
     }
 });
 
-// === Стриминг аудио ===
+// === Стриминг аудио через Piped ===
 app.get('/stream/:videoId', async (req, res) => {
     const videoId = req.params.videoId;
     if (!videoId) return res.status(400).send('No video ID');
 
-    console.log(`\n=== Stream request for ${videoId} ===`);
-
-    const requestOptions = {
-        headers: {
-            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
-            'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8',
-            'Accept-Language': 'en-US,en;q=0.5',
-            'Connection': 'keep-alive',
-        }
-    };
-
-    let cookiePath = path.join(__dirname, 'cookies.txt');
-    if (fs.existsSync(cookiePath)) {
-        console.log('Using cookies file');
-        requestOptions.headers['Cookie'] = fs.readFileSync(cookiePath, 'utf-8').trim();
-    }
+    console.log(`=== Stream request for ${videoId} ===`);
 
     try {
-        const info = await ytdl.getInfo(videoId, { requestOptions });
-        const audioFormat = ytdl.chooseFormat(info.formats, { quality: 'highestaudio' });
+        // 1. Получаем информацию о потоках через Piped
+        const infoRes = await axios.get(`${PIPED_API}/streams/${videoId}`);
+        const streams = infoRes.data;
 
-        if (!audioFormat) {
-            console.error('No audio format found');
-            return res.status(404).send('No audio format found');
+        // Ищем аудиодорожку (audioStreams)
+        const audioStreams = streams.audioStreams || [];
+        if (audioStreams.length === 0) {
+            return res.status(404).send('No audio stream found');
         }
 
-        console.log(`Selected format: ${audioFormat.itag}, codec: ${audioFormat.codecs}, bitrate: ${audioFormat.audioBitrate}`);
+        // Берём самую качественную (обычно последняя в массиве с наибольшим bitrate)
+        const bestAudio = audioStreams.reduce((best, current) => {
+            return (current.bitrate > best.bitrate) ? current : best;
+        }, audioStreams[0]);
 
-        res.setHeader('Content-Type', 'audio/mpeg');
-        res.setHeader('Transfer-Encoding', 'chunked');
-        res.setHeader('Cache-Control', 'no-cache');
+        console.log(`Selected audio: ${bestAudio.codec}, bitrate: ${bestAudio.bitrate}kbps`);
 
-        const stream = ytdl(videoId, {
-            format: audioFormat,
-            requestOptions,
-            highWaterMark: 1024 * 1024
-        });
+        // 2. Piped возвращает прямую ссылку на аудиофайл (на своём же сервере)
+        const audioUrl = bestAudio.url;
 
-        stream.on('error', (err) => {
-            console.error('!!! STREAM ERROR:', err.message);
-            if (!res.headersSent) {
-                res.status(500).send(`Stream error: ${err.message}`);
+        // 3. Проксируем поток клиенту
+        const audioResponse = await axios({
+            method: 'get',
+            url: audioUrl,
+            responseType: 'stream',
+            headers: {
+                'User-Agent': 'Mozilla/5.0 (compatible; MusicPlayer/1.0)'
             }
         });
 
-        stream.on('end', () => {
-            console.log(`Stream finished for ${videoId}`);
+        res.setHeader('Content-Type', 'audio/mpeg');
+        res.setHeader('Transfer-Encoding', 'chunked');
+
+        audioResponse.data.on('error', (err) => {
+            console.error('Proxy stream error:', err.message);
+            if (!res.headersSent) {
+                res.status(500).send('Stream error');
+            }
         });
 
-        stream.pipe(res);
+        audioResponse.data.pipe(res);
     } catch (err) {
-        console.error('!!! SETUP ERROR:', err.message);
+        console.error('Stream setup error:', err.message);
         if (!res.headersSent) {
-            res.status(500).send(`Setup error: ${err.message}`);
+            res.status(500).send('Setup error: ' + err.message);
         }
     }
 });
