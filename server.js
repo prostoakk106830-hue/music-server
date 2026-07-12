@@ -8,30 +8,27 @@ const PORT = process.env.PORT || 3000;
 app.use(cors());
 app.use(express.json());
 
-// === Поиск треков через SoundCloud ===
+// Базовый URL для неофициального, но стабильного API JioSaavn
+const JIOSAAVN_API = 'https://saavn.me';
+
+// === Поиск треков ===
 app.get('/search', async (req, res) => {
     const query = req.query.q;
     if (!query) return res.status(400).json({ error: 'Query is required' });
 
     try {
-        // Используем публичный поиск SoundCloud
-        const response = await axios.get('https://api-v2.soundcloud.com/search/tracks', {
-            params: {
-                q: query,
-                client_id: 'WCTHl2NTW7JXl6BZOxyBvR8xM7QL9PkJ', // публичный client_id
-                limit: 20,
-                offset: 0
-            }
+        const response = await axios.get(`${JIOSAAVN_API}/search/songs`, {
+            params: { query }
         });
 
-        const tracks = response.data.collection.map(track => ({
-            id: track.id.toString(),
-            title: track.title,
-            artist: track.user.username,
-            thumbnail: track.artwork_url ? track.artwork_url.replace('large.jpg', 't500x500.jpg') : '',
-            duration: formatDuration(track.duration),
-            url: track.permalink_url,
-            streamUrl: track.stream_url ? `${track.stream_url}?client_id=WCTHl2NTW7JXl6BZOxyBvR8xM7QL9PkJ` : null
+        const songs = response.data.results || [];
+        const tracks = songs.map(song => ({
+            id: song.id,
+            title: song.name,
+            artist: song.primaryArtists || 'Неизвестный исполнитель',
+            thumbnail: song.image ? song.image[2]?.link : '', // 500x500 обычно
+            duration: formatDuration(song.duration),
+            url: song.url || ''
         }));
 
         res.json(tracks);
@@ -41,32 +38,28 @@ app.get('/search', async (req, res) => {
     }
 });
 
-// === Потоковое аудио ===
-app.get('/stream/:trackId', async (req, res) => {
-    const trackId = req.params.trackId;
-    if (!trackId) return res.status(400).send('No track ID');
+// === Получение аудиопотока ===
+app.get('/stream/:songId', async (req, res) => {
+    const songId = req.params.songId;
+    if (!songId) return res.status(400).send('No song ID');
 
-    console.log(`=== Stream request for ${trackId} ===`);
+    console.log(`=== Stream request for song ${songId} ===`);
 
     try {
-        // Сначала получаем информацию о треке, чтобы достать stream_url
-        const infoRes = await axios.get(`https://api-v2.soundcloud.com/tracks/${trackId}`, {
-            params: {
-                client_id: 'WCTHl2NTW7JXl6BZOxyBvR8xM7QL9PkJ'
-            }
+        // Получаем информацию о треке
+        const songRes = await axios.get(`${JIOSAAVN_API}/song`, {
+            params: { id: songId }
         });
 
-        const streamUrl = infoRes.data.stream_url;
-        if (!streamUrl) {
+        const songData = songRes.data;
+        if (!songData || !songData.media_url) {
             return res.status(404).send('No stream URL found');
         }
 
-        const fullUrl = `${streamUrl}?client_id=WCTHl2NTW7JXl6BZOxyBvR8xM7QL9PkJ`;
-
-        // Проксируем аудиопоток клиенту
+        // Проксируем аудиопоток
         const audioResponse = await axios({
             method: 'get',
-            url: fullUrl,
+            url: songData.media_url,
             responseType: 'stream',
             headers: {
                 'User-Agent': 'Mozilla/5.0'
@@ -77,7 +70,7 @@ app.get('/stream/:trackId', async (req, res) => {
         res.setHeader('Transfer-Encoding', 'chunked');
 
         audioResponse.data.on('error', (err) => {
-            console.error('Proxy stream error:', err.message);
+            console.error('Stream proxy error:', err.message);
             if (!res.headersSent) {
                 res.status(500).send('Stream error');
             }
@@ -92,12 +85,11 @@ app.get('/stream/:trackId', async (req, res) => {
     }
 });
 
-// Вспомогательная функция: форматирование миллисекунд в мин:сек
-function formatDuration(ms) {
-    const totalSeconds = Math.floor(ms / 1000);
-    const minutes = Math.floor(totalSeconds / 60);
-    const seconds = totalSeconds % 60;
-    return `${minutes}:${seconds.toString().padStart(2, '0')}`;
+function formatDuration(seconds) {
+    if (!seconds) return '0:00';
+    const mins = Math.floor(seconds / 60);
+    const secs = Math.floor(seconds % 60);
+    return `${mins}:${secs.toString().padStart(2, '0')}`;
 }
 
 app.listen(PORT, () => {
